@@ -1,0 +1,859 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>EMBER SQUAD — turn-based tactics</title>
+<style>
+  html,body{margin:0;padding:0;background:#14100d;height:100%;overflow:hidden}
+  #wrap{display:flex;align-items:center;justify-content:center;height:100vh}
+  canvas{max-width:100vw;max-height:100vh;box-shadow:0 0 60px rgba(0,0,0,.7);cursor:pointer}
+</style>
+</head>
+<body>
+<div id="wrap"><canvas id="cv" width="1280" height="800"></canvas></div>
+<script>
+'use strict';
+/* EMBER SQUAD — a four-soldier tactics game in one file.
+   Cover, high ground, readable enemy intent, three missions.
+   Deterministic per ?seed= ; ?shot= stages a fixed scene. */
+const params = new URLSearchParams(location.search);
+const SEED = parseInt(params.get('seed') || '7', 10) || 7;
+const SHOT = params.get('shot') || '';
+let rngState = SEED >>> 0;
+function rnd(){ rngState |= 0; rngState = rngState + 0x6D2B79F5 | 0;
+  let t = Math.imul(rngState ^ rngState >>> 15, 1 | rngState);
+  t = t + Math.imul(t ^ t >>> 7, 61 | t) ^ t;
+  return ((t ^ t >>> 14) >>> 0) / 4294967296; }
+function ri(a,b){ return a + Math.floor(rnd() * (b - a + 1)); }
+function clamp(v,a,b){ return v < a ? a : v > b ? b : v; }
+function dist(a,b){ return Math.abs(a.x-b.x) + Math.abs(a.y-b.y); }
+
+const W = 12, H = 9, TILE = 72, OX = 24, OY = 104;
+const cv = document.getElementById('cv');
+const ctx = cv.getContext('2d');
+
+const CLASSES = {
+  assault:{ name:'Vega',  role:'Assault', hp:14, move:5, range:6,  dmg:[4,6], color:'#e08a3c', letter:'A',
+            ability:'Grenade', abText:'Lob a grenade: 3 damage to a 3x3 area, no cover save.' },
+  sniper: { name:'Ilya',  role:'Sniper',  hp:9,  move:4, range:11, dmg:[6,9], color:'#7fb069', letter:'S',
+            ability:'Deadeye', abText:'One aimed shot: +35% to hit and +3 damage.' },
+  medic:  { name:'Noor',  role:'Medic',   hp:10, move:5, range:5,  dmg:[2,4], color:'#e8e3d9', letter:'M',
+            ability:'Patch Up', abText:'Restore 6 HP to an ally within 4 tiles.' },
+  heavy:  { name:'Bruno', role:'Heavy',   hp:20, move:3, range:5,  dmg:[5,8], color:'#c75146', letter:'H',
+            ability:'Suppress', abText:'Pin an enemy down: -35% to hit until its next turn ends.' },
+};
+const ETYPES = {
+  grunt:   { name:'Grunt',    hp:8,  move:4, range:6,  dmg:[2,4], color:'#8d3b3b', letter:'g' },
+  rusher:  { name:'Rusher',   hp:7,  move:6, range:2,  dmg:[4,6], color:'#b3541e', letter:'r' },
+  marksman:{ name:'Marksman', hp:7,  move:3, range:10, dmg:[4,6], color:'#6e3b8d', letter:'m' },
+  brute:   { name:'Brute',    hp:16, move:3, range:5,  dmg:[4,7], color:'#5e2129', letter:'B' },
+};
+
+/* legend: . floor  # full cover (blocks sight)  c half cover crate
+   ^ high ground  X extraction zone */
+const MISSIONS = [
+  { title:'Mission 1 — Ashes at the Depot', type:'eliminate',
+    objective:'Eliminate every hostile in the depot yard.',
+    map:[
+      '............',
+      '.cc..##..cc.',
+      '....c....c..',
+      '..##..^^..#.',
+      '.....^^.....',
+      '.c...##...c.',
+      '....c..c....',
+      '.cc..##..cc.',
+      '............'],
+    players:[[0,7],[2,8],[0,8],[1,8]],
+    enemies:[['grunt',9,1],['grunt',8,2],['rusher',8,4],['marksman',10,0],['grunt',8,7]] },
+  { title:'Mission 2 — Hold the Relay', type:'survive', rounds:5,
+    objective:'Survive 5 rounds while the relay charges. Waves are coming.',
+    map:[
+      '..c......c..',
+      '....##......',
+      '.#...^^...#.',
+      '.....^^.....',
+      '.cc..##..cc.',
+      '.....^^.....',
+      '.#...^^...#.',
+      '....##......',
+      '..c......c..'],
+    players:[[4,4],[7,4],[5,3],[6,5]],
+    enemies:[['grunt',1,0],['grunt',10,0],['rusher',0,4],['grunt',11,8]],
+    waves:{ 2:[['rusher',0,0],['grunt',11,0]], 4:[['marksman',0,8],['rusher',11,4],['grunt',11,8]] } },
+  { title:'Mission 3 — Run for the Ember', type:'extract',
+    objective:'Get at least 2 soldiers into the extraction zone (top right).',
+    map:[
+      '.........XXX',
+      '.cc..##..cX.',
+      '....c.......',
+      '..#...^^..#.',
+      '.....^^..c..',
+      '.c...##.....',
+      '....c...##..',
+      '.##....c....',
+      '.....cc.....'],
+    players:[[0,7],[1,8],[0,8],[2,8]],
+    enemies:[['grunt',6,2],['marksman',9,4],['rusher',4,5],['grunt',7,6],['brute',7,1],['grunt',10,7]] },
+];
+
+let G = null;
+function newSquad(){
+  return Object.keys(CLASSES).map(function(k,i){
+    const c = CLASSES[k];
+    return { id:'p'+i, side:'p', cls:k, name:c.name, role:c.role, letter:c.letter,
+      color:c.color, x:0, y:0, hp:c.hp, maxhp:c.hp, ap:2, move:c.move,
+      range:c.range, dmg:c.dmg, ability:c.ability, abText:c.abText,
+      suppressed:false, alive:true, intent:'' };
+  });
+}
+function makeEnemy(type,x,y,n){
+  const t = ETYPES[type];
+  return { id:'e'+n, side:'e', cls:type, name:t.name, role:t.name, letter:t.letter,
+    color:t.color, x:x, y:y, hp:t.hp, maxhp:t.hp, ap:2, move:t.move,
+    range:t.range, dmg:t.dmg, ability:'', abText:'', suppressed:false,
+    alive:true, intent:'' };
+}
+let enemySeq = 0;
+function startMission(idx, squad){
+  const m = MISSIONS[idx];
+  G = { screen:'play', mission:idx, round:1, phase:'player',
+        grid:m.map.map(function(r){ return r.split(''); }),
+        squad:squad, enemies:[], sel:null, mode:'move', hover:null,
+        cursor:{x:1,y:7}, log:[], effects:[], buttons:[], busy:false,
+        over:false, kills:0, shots:0, hits:0 };
+  squad.forEach(function(u,i){ u.x = m.players[i][0]; u.y = m.players[i][1];
+    u.ap = 2; u.suppressed = false; });
+  m.enemies.forEach(function(e){ G.enemies.push(makeEnemy(e[0],e[1],e[2],enemySeq++)); });
+  log(m.title + ' — ' + m.objective);
+  selectUnit(squad.find(function(u){ return u.alive; }) || squad[0]);
+  computeIntents();
+}
+function log(s){ G.log.unshift(s); if (G.log.length > 40) G.log.pop(); }
+function tileAt(x,y){ return (x<0||y<0||x>=W||y>=H) ? '#' : G.grid[y][x]; }
+function unitAt(x,y){
+  return G.squad.concat(G.enemies).find(function(u){ return u.alive && u.x===x && u.y===y; }) || null;
+}
+function passable(x,y){
+  const t = tileAt(x,y);
+  return t !== '#' && t !== 'c' && !unitAt(x,y);
+}
+
+/* ---------- tactics math ---------- */
+function los(a,b){
+  let x0=a.x, y0=a.y; const x1=b.x, y1=b.y;
+  const dx=Math.abs(x1-x0), dy=-Math.abs(y1-y0);
+  const sx=x0<x1?1:-1, sy=y0<y1?1:-1; let err=dx+dy;
+  while(true){
+    if(!(x0===a.x&&y0===a.y) && !(x0===x1&&y0===y1) && tileAt(x0,y0)==='#') return false;
+    if(x0===x1&&y0===y1) return true;
+    const e2=2*err;
+    if(e2>=dy){ err+=dy; x0+=sx; }
+    if(e2<=dx){ err+=dx; y0+=sy; }
+  }
+}
+function coverAgainst(att, def){
+  /* cover counts when a crate/wall sits beside the defender,
+     on the side the shot comes from */
+  let best = 0;
+  const dirs = [[1,0],[-1,0],[0,1],[0,-1]];
+  for (const d of dirs){
+    const cx = def.x + d[0], cy = def.y + d[1];
+    const t = tileAt(cx,cy);
+    if (t !== 'c' && t !== '#') continue;
+    const toward = (att.x - def.x) * d[0] + (att.y - def.y) * d[1];
+    if (toward > 0) best = Math.max(best, t === '#' ? 40 : 20);
+  }
+  return best;
+}
+function hitChance(att, def, bonus){
+  let c = 75 + (bonus || 0);
+  c -= coverAgainst(att, def);
+  if (tileAt(att.x,att.y) === '^' && tileAt(def.x,def.y) !== '^') c += 15;
+  if (tileAt(def.x,def.y) === '^' && tileAt(att.x,att.y) !== '^') c -= 10;
+  const d = dist(att, def);
+  if (d > att.range - 2) c -= (d - (att.range - 2)) * 5;
+  if (att.suppressed) c -= 35;
+  return clamp(c, 5, 95);
+}
+function reachable(u){
+  /* BFS: map "x,y" -> steps, within u.move, through open tiles */
+  const seen = {}; const q = [[u.x,u.y,0]]; seen[u.x+','+u.y] = 0;
+  while (q.length){
+    const cur = q.shift(); const x=cur[0], y=cur[1], s=cur[2];
+    if (s >= u.move) continue;
+    for (const d of [[1,0],[-1,0],[0,1],[0,-1]]){
+      const nx=x+d[0], ny=y+d[1], k=nx+','+ny;
+      if (k in seen) continue;
+      if (!passable(nx,ny)) continue;
+      seen[k] = s+1; q.push([nx,ny,s+1]);
+    }
+  }
+  delete seen[u.x+','+u.y];
+  return seen;
+}
+function canShoot(att, def){
+  return def.alive && dist(att,def) <= att.range && los(att,def);
+}
+function bestTarget(e){
+  let best = null, bestScore = -1;
+  for (const p of G.squad){
+    if (!p.alive || !canShoot(e,p)) continue;
+    const score = hitChance(e,p) + (p.hp <= 5 ? 25 : 0);
+    if (score > bestScore){ bestScore = score; best = p; }
+  }
+  return best;
+}
+function computeIntents(){
+  for (const e of G.enemies){
+    if (!e.alive){ e.intent = ''; continue; }
+    const t = bestTarget(e);
+    if (t) e.intent = 'SHOOT ' + t.name + ' ~' + hitChance(e,t) + '%';
+    else if (e.cls === 'rusher') e.intent = 'CHARGE the squad';
+    else e.intent = 'ADVANCE to cover';
+  }
+}
+function fx(kind, x, y, text, color){
+  G.effects.push({ kind:kind, x:x, y:y, text:text||'', color:color||'#fff',
+                   t0:performance.now() });
+}
+function tracer(a,b,hit){
+  G.effects.push({ kind:'tracer', x:a.x, y:a.y, x2:b.x, y2:b.y,
+                   color: hit ? '#ffd166' : '#9a8f7d', t0:performance.now() });
+}
+
+/* ---------- actions ---------- */
+function selectUnit(u){
+  if (!u) return;
+  G.sel = u; G.mode = 'move'; G.cursor = { x:u.x, y:u.y };
+}
+function spendAp(u){ u.ap = Math.max(0, u.ap - 1); }
+function doMove(u, x, y){
+  u.x = x; u.y = y; spendAp(u);
+  fx('ring', x, y, '', '#e8c872');
+  log(u.name + ' moves to ' + (x+1) + ',' + (y+1) + '.');
+  afterPlayerAction();
+}
+function resolveShot(att, def, bonus, extraDmg){
+  const chance = hitChance(att, def, bonus);
+  const roll = ri(1,100);
+  const hit = roll <= chance;
+  tracer(att, def, hit);
+  if (att.side === 'p'){ G.shots++; if (hit) G.hits++; }
+  if (hit){
+    const dmg = ri(att.dmg[0], att.dmg[1]) + (extraDmg || 0);
+    def.hp -= dmg;
+    fx('text', def.x, def.y, '-' + dmg, '#ff6b5e');
+    log(att.name + ' hits ' + def.name + ' for ' + dmg + ' (' + chance + '%).');
+    if (def.hp <= 0){
+      def.hp = 0; def.alive = false;
+      fx('text', def.x, def.y, 'DOWN', '#ffd166');
+      log(def.name + ' is down!');
+      if (def.side === 'e') G.kills++;
+    }
+  } else {
+    fx('text', def.x, def.y, 'MISS', '#cfc7b8');
+    log(att.name + ' misses ' + def.name + ' (' + chance + '%).');
+  }
+  return hit;
+}
+function doShoot(u, target){
+  spendAp(u);
+  resolveShot(u, target, 0, 0);
+  afterPlayerAction();
+}
+function doAbility(u, x, y){
+  const target = unitAt(x,y);
+  if (u.cls === 'assault'){
+    spendAp(u);
+    fx('blast', x, y, '', '#ff9f43');
+    log(u.name + ' lobs a grenade!');
+    for (const e of G.enemies){
+      if (e.alive && Math.abs(e.x-x) <= 1 && Math.abs(e.y-y) <= 1){
+        e.hp -= 3; fx('text', e.x, e.y, '-3', '#ff6b5e');
+        if (e.hp <= 0){ e.hp = 0; e.alive = false; G.kills++;
+          log(e.name + ' is down!'); }
+      }
+    }
+  } else if (u.cls === 'sniper' && target && target.side === 'e'){
+    spendAp(u); log(u.name + ' takes a deadeye shot.');
+    resolveShot(u, target, 35, 3);
+  } else if (u.cls === 'medic' && target && target.side === 'p'){
+    spendAp(u);
+    target.hp = Math.min(target.maxhp, target.hp + 6);
+    fx('text', target.x, target.y, '+6', '#7fb069');
+    log(u.name + ' patches up ' + target.name + ' (+6 HP).');
+  } else if (u.cls === 'heavy' && target && target.side === 'e'){
+    spendAp(u); target.suppressed = true;
+    fx('text', target.x, target.y, 'PINNED', '#e8c872');
+    log(u.name + ' suppresses ' + target.name + ' (-35% to hit).');
+  } else return;
+  afterPlayerAction();
+}
+function abilityTargets(u){
+  const out = [];
+  if (u.cls === 'assault'){
+    for (let y=0;y<H;y++) for (let x=0;x<W;x++)
+      if (dist(u,{x:x,y:y}) <= 6 && los(u,{x:x,y:y})) out.push([x,y]);
+  } else if (u.cls === 'medic'){
+    for (const p of G.squad)
+      if (p.alive && p.hp < p.maxhp && dist(u,p) <= 4) out.push([p.x,p.y]);
+  } else {
+    for (const e of G.enemies)
+      if (e.alive && dist(u,e) <= u.range && los(u,e)) out.push([e.x,e.y]);
+  }
+  return out;
+}
+
+function afterPlayerAction(){
+  computeIntents();
+  if (checkMissionEnd()) return;
+  if (G.sel && G.sel.ap <= 0){
+    const next = G.squad.find(function(u){ return u.alive && u.ap > 0; });
+    if (next) selectUnit(next);
+  }
+}
+function checkMissionEnd(){
+  if (G.over) return true;
+  const m = MISSIONS[G.mission];
+  if (!G.squad.some(function(u){ return u.alive; })){
+    G.over = true; G.screen = 'lose'; return true;
+  }
+  let won = false;
+  if (m.type === 'eliminate' && !G.enemies.some(function(e){ return e.alive; })) won = true;
+  if (m.type === 'extract'){
+    const inZone = G.squad.filter(function(u){
+      return u.alive && tileAt(u.x,u.y) === 'X'; }).length;
+    if (inZone >= 2) won = true;
+  }
+  if (won) missionWon();
+  return won;
+}
+function missionWon(){
+  G.over = true;
+  if (G.mission >= MISSIONS.length - 1){ G.screen = 'win'; return; }
+  /* squad carries over: half of missing HP restored, downed revived */
+  for (const u of G.squad){
+    if (!u.alive){ u.alive = true; u.hp = Math.ceil(u.maxhp * 0.4); }
+    else u.hp = Math.min(u.maxhp, u.hp + Math.ceil((u.maxhp - u.hp) / 2));
+  }
+  G.screen = 'brief';
+}
+function endPlayerTurn(){
+  if (G.phase !== 'player' || G.busy || G.over) return;
+  G.phase = 'enemy'; G.busy = true;
+  log('— Enemy turn, round ' + G.round + ' —');
+  const queue = G.enemies.filter(function(e){ return e.alive; });
+  let i = 0;
+  function step(){
+    if (checkMissionEnd()){ G.busy = false; return; }
+    if (i >= queue.length){ startPlayerTurn(); return; }
+    const e = queue[i++];
+    if (e.alive) enemyAct(e);
+    setTimeout(step, SHOT ? 0 : 520);
+  }
+  setTimeout(step, SHOT ? 0 : 350);
+}
+function enemyAct(e){
+  e.ap = 2;
+  while (e.ap > 0 && e.alive){
+    const t = bestTarget(e);
+    const exposed = t && coverAgainst(t, e) === 0;
+    if (t && !exposed){ spendAp(e); resolveShot(e, t, 0, 0); continue; }
+    /* move: prefer a reachable tile with cover/elevation and a shot,
+       otherwise close distance to the nearest soldier */
+    const reach = reachable(e);
+    let bestTile = null, bestScore = -1e9;
+    const spots = Object.keys(reach).map(function(k){
+      const p = k.split(','); return { x:+p[0], y:+p[1] }; });
+    spots.push({ x:e.x, y:e.y });
+    for (const s of spots){
+      const ghost = { x:s.x, y:s.y, range:e.range, suppressed:e.suppressed };
+      let score = 0;
+      let nearest = 99;
+      for (const p of G.squad){
+        if (!p.alive) continue;
+        nearest = Math.min(nearest, dist(s,p));
+        if (dist(s,p) <= e.range && los(ghost,p))
+          score = Math.max(score, 100 + hitChance(ghost,p));
+      }
+      score -= nearest * 6;
+      /* cover value against the squad's current positions */
+      for (const p of G.squad)
+        if (p.alive) score += coverAgainst(p, s) * 0.7;
+      if (tileAt(s.x,s.y) === '^') score += 18;
+      if (e.cls === 'rusher') score -= nearest * 10;
+      if (score > bestScore){ bestScore = score; bestTile = s; }
+    }
+    if (bestTile && (bestTile.x !== e.x || bestTile.y !== e.y)){
+      e.x = bestTile.x; e.y = bestTile.y; spendAp(e);
+      fx('ring', e.x, e.y, '', '#c75146');
+      const t2 = bestTarget(e);
+      if (t2 && e.ap > 0){ spendAp(e); resolveShot(e, t2, 0, 0); }
+    } else if (t){ spendAp(e); resolveShot(e, t, 0, 0); }
+    else break;
+  }
+  e.suppressed = false;
+}
+function startPlayerTurn(){
+  G.round++;
+  const m = MISSIONS[G.mission];
+  if (m.type === 'survive' && G.round > m.rounds){
+    G.busy = false; missionWon(); return;
+  }
+  if (m.waves && m.waves[G.round]){
+    for (const w of m.waves[G.round]){
+      let x = w[1], y = w[2];
+      if (!passable(x,y)){ /* nudge to a free neighbour */
+        outer: for (let dy=-1;dy<=1;dy++) for (let dx=-1;dx<=1;dx++)
+          if (passable(x+dx,y+dy)){ x+=dx; y+=dy; break outer; }
+      }
+      G.enemies.push(makeEnemy(w[0], x, y, enemySeq++));
+    }
+    log('Reinforcements arrive!');
+  }
+  for (const u of G.squad){ u.ap = 2; u.suppressed = false; }
+  G.phase = 'player'; G.busy = false;
+  log('— Round ' + G.round + ': your move —');
+  const first = G.squad.find(function(u){ return u.alive; });
+  if (first) selectUnit(first);
+  computeIntents();
+  checkMissionEnd();
+}
+
+/* ---------- rendering ---------- */
+function px(x){ return OX + x * TILE; }
+function py(y){ return OY + y * TILE; }
+function rr(x,y,w,h,r){
+  ctx.beginPath();
+  ctx.moveTo(x+r,y); ctx.arcTo(x+w,y,x+w,y+h,r); ctx.arcTo(x+w,y+h,x,y+h,r);
+  ctx.arcTo(x,y+h,x,y,r); ctx.arcTo(x,y,x+w,y,r); ctx.closePath();
+}
+function text(s,x,y,size,color,align,bold){
+  ctx.fillStyle = color; ctx.textAlign = align || 'left';
+  ctx.font = (bold ? '700 ' : '') + size + 'px Georgia, serif';
+  ctx.fillText(s,x,y);
+}
+function drawTile(x,y){
+  const t = tileAt(x,y), X = px(x), Y = py(y);
+  const checker = (x + y) % 2 === 0;
+  ctx.fillStyle = t === '^' ? '#5a4a33' : t === 'X' ? '#2e4a3a'
+                : checker ? '#3a3128' : '#342c23';
+  ctx.fillRect(X,Y,TILE,TILE);
+  ctx.strokeStyle = 'rgba(0,0,0,.35)'; ctx.strokeRect(X+.5,Y+.5,TILE-1,TILE-1);
+  if (t === '^'){
+    ctx.fillStyle = 'rgba(232,200,114,.5)';
+    ctx.beginPath();
+    ctx.moveTo(X+18,Y+46); ctx.lineTo(X+36,Y+24); ctx.lineTo(X+54,Y+46);
+    ctx.closePath(); ctx.fill();
+    text('HIGH', X+TILE/2, Y+62, 10, '#e8c872', 'center', true);
+  }
+  if (t === 'X'){
+    ctx.strokeStyle = '#7fb069'; ctx.lineWidth = 2;
+    ctx.strokeRect(X+5,Y+5,TILE-10,TILE-10); ctx.lineWidth = 1;
+    text('EXIT', X+TILE/2, Y+42, 13, '#a8d08d', 'center', true);
+  }
+  if (t === 'c'){
+    ctx.fillStyle = '#7a5a36'; rr(X+10,Y+22,TILE-20,TILE-30,4); ctx.fill();
+    ctx.fillStyle = '#8f6b40'; rr(X+10,Y+22,TILE-20,12,4); ctx.fill();
+    ctx.strokeStyle = 'rgba(0,0,0,.5)';
+    ctx.beginPath(); ctx.moveTo(X+10,Y+40); ctx.lineTo(X+TILE-10,Y+40); ctx.stroke();
+    text('½', X+TILE/2, Y+20, 13, '#e8c872', 'center', true);
+  }
+  if (t === '#'){
+    ctx.fillStyle = '#4c4438'; rr(X+4,Y+6,TILE-8,TILE-10,5); ctx.fill();
+    ctx.fillStyle = '#635a49'; rr(X+4,Y+6,TILE-8,16,5); ctx.fill();
+    ctx.fillStyle = 'rgba(0,0,0,.35)';
+    ctx.fillRect(X+4,Y+34,TILE-8,4); ctx.fillRect(X+4,Y+52,TILE-8,4);
+    text('FULL', X+TILE/2, Y+20, 10, '#d8cfba', 'center', true);
+  }
+}
+function drawHighlights(){
+  const u = G.sel;
+  if (!u || !u.alive || G.phase !== 'player' || u.ap <= 0) return;
+  if (G.mode === 'move'){
+    const reach = reachable(u);
+    for (const k in reach){
+      const p = k.split(','), x = +p[0], y = +p[1];
+      ctx.fillStyle = 'rgba(127,176,105,.34)';
+      ctx.fillRect(px(x)+3, py(y)+3, TILE-6, TILE-6);
+      ctx.strokeStyle = 'rgba(168,208,141,.8)';
+      ctx.strokeRect(px(x)+3.5, py(y)+3.5, TILE-7, TILE-7);
+    }
+  } else if (G.mode === 'shoot'){
+    for (const e of G.enemies){
+      if (!e.alive || !canShoot(u,e)) continue;
+      ctx.strokeStyle = '#ff6b5e'; ctx.lineWidth = 3;
+      ctx.strokeRect(px(e.x)+3, py(e.y)+3, TILE-6, TILE-6);
+      ctx.lineWidth = 1;
+      text(hitChance(u,e) + '%', px(e.x)+TILE/2, py(e.y)-4, 15, '#ffd166', 'center', true);
+    }
+  } else if (G.mode === 'ability'){
+    for (const s of abilityTargets(u)){
+      ctx.fillStyle = 'rgba(232,200,114,.30)';
+      ctx.fillRect(px(s[0])+3, py(s[1])+3, TILE-6, TILE-6);
+      ctx.strokeStyle = '#e8c872';
+      ctx.strokeRect(px(s[0])+3.5, py(s[1])+3.5, TILE-7, TILE-7);
+    }
+  }
+  if (G.hover){
+    ctx.strokeStyle = 'rgba(255,255,255,.75)'; ctx.lineWidth = 2;
+    ctx.strokeRect(px(G.hover.x)+1.5, py(G.hover.y)+1.5, TILE-3, TILE-3);
+    ctx.lineWidth = 1;
+  }
+  ctx.strokeStyle = 'rgba(255,209,102,.9)'; ctx.setLineDash([5,4]);
+  ctx.strokeRect(px(G.cursor.x)+6.5, py(G.cursor.y)+6.5, TILE-13, TILE-13);
+  ctx.setLineDash([]);
+}
+function drawUnit(u){
+  if (!u.alive) return;
+  const cx = px(u.x) + TILE/2, cy = py(u.y) + TILE/2 + 2;
+  ctx.fillStyle = 'rgba(0,0,0,.45)';
+  ctx.beginPath(); ctx.ellipse(cx, cy+22, 22, 7, 0, 0, 7); ctx.fill();
+  /* body */
+  ctx.fillStyle = u.color;
+  ctx.beginPath(); ctx.arc(cx, cy, 21, 0, 7); ctx.fill();
+  ctx.fillStyle = 'rgba(0,0,0,.28)';
+  ctx.beginPath(); ctx.arc(cx, cy+7, 21, 0.15*Math.PI, 0.85*Math.PI); ctx.fill();
+  /* helmet band + class letter */
+  ctx.fillStyle = u.side === 'p' ? '#241d16' : '#1c0f0f';
+  ctx.beginPath(); ctx.arc(cx, cy-3, 21, Math.PI, 2*Math.PI); ctx.fill();
+  text(u.letter, cx, cy+8, 19, u.cls==='medic' ? '#241d16' : '#fff7e8', 'center', true);
+  if (G.sel === u && u.side === 'p'){
+    ctx.strokeStyle = '#ffd166'; ctx.lineWidth = 3;
+    ctx.beginPath(); ctx.arc(cx, cy, 26, 0, 7); ctx.stroke(); ctx.lineWidth = 1;
+  }
+  /* HP bar */
+  const w = 46, frac = u.hp / u.maxhp;
+  ctx.fillStyle = 'rgba(0,0,0,.65)'; ctx.fillRect(cx-w/2, cy-36, w, 7);
+  ctx.fillStyle = frac > .5 ? '#7fb069' : frac > .25 ? '#e8c872' : '#ff6b5e';
+  ctx.fillRect(cx-w/2+1, cy-35, (w-2)*frac, 5);
+  text(u.hp + '', cx, cy-40, 11, '#fff7e8', 'center', true);
+  if (u.side === 'p'){
+    for (let i=0;i<2;i++){
+      ctx.fillStyle = i < u.ap ? '#ffd166' : 'rgba(255,255,255,.22)';
+      ctx.beginPath(); ctx.arc(cx-8+i*16, cy+31, 5, 0, 7); ctx.fill();
+    }
+  } else if (u.intent){
+    const icon = u.intent.indexOf('SHOOT') === 0 ? '◎'
+               : u.intent.indexOf('CHARGE') === 0 ? '»' : '↑';
+    ctx.fillStyle = 'rgba(20,10,8,.85)';
+    ctx.beginPath(); ctx.arc(cx+24, cy-24, 11, 0, 7); ctx.fill();
+    ctx.strokeStyle = '#ff6b5e'; ctx.stroke();
+    text(icon, cx+24, cy-19, 13, '#ffb3ab', 'center', true);
+  }
+  if (u.suppressed) text('PINNED', cx, cy+46, 10, '#e8c872', 'center', true);
+}
+function drawEffects(now){
+  G.effects = G.effects.filter(function(e){ return now - e.t0 < 900; });
+  for (const e of G.effects){
+    const age = (now - e.t0) / 900;
+    if (e.kind === 'tracer'){
+      ctx.strokeStyle = e.color; ctx.globalAlpha = 1 - age; ctx.lineWidth = 3;
+      ctx.beginPath();
+      ctx.moveTo(px(e.x)+TILE/2, py(e.y)+TILE/2);
+      ctx.lineTo(px(e.x2)+TILE/2, py(e.y2)+TILE/2);
+      ctx.stroke(); ctx.lineWidth = 1; ctx.globalAlpha = 1;
+    } else if (e.kind === 'text'){
+      ctx.globalAlpha = 1 - age;
+      text(e.text, px(e.x)+TILE/2, py(e.y)+18-age*26, 19, e.color, 'center', true);
+      ctx.globalAlpha = 1;
+    } else if (e.kind === 'ring'){
+      ctx.strokeStyle = e.color; ctx.globalAlpha = 1 - age; ctx.lineWidth = 3;
+      ctx.beginPath();
+      ctx.arc(px(e.x)+TILE/2, py(e.y)+TILE/2, 10+age*26, 0, 7); ctx.stroke();
+      ctx.lineWidth = 1; ctx.globalAlpha = 1;
+    } else if (e.kind === 'blast'){
+      ctx.fillStyle = 'rgba(255,159,67,' + (0.55*(1-age)) + ')';
+      ctx.fillRect(px(e.x-1), py(e.y-1), TILE*3, TILE*3);
+    }
+  }
+}
+
+function wrap(s, x, y, maxW, size, color, lh){
+  const words = s.split(' '); let line = '', yy = y;
+  ctx.font = size + 'px Georgia, serif';
+  for (const w of words){
+    if (ctx.measureText(line + ' ' + w).width > maxW && line){
+      text(line, x, yy, size, color); line = w; yy += lh;
+    } else line = line ? line + ' ' + w : w;
+  }
+  if (line) text(line, x, yy, size, color);
+  return yy + lh;
+}
+function button(x,y,w,h,label,action,active,disabled){
+  G.buttons.push({ x:x,y:y,w:w,h:h,action:action,disabled:!!disabled });
+  ctx.fillStyle = disabled ? '#3a332a' : active ? '#8a5a24' : '#4a3d2c';
+  rr(x,y,w,h,7); ctx.fill();
+  ctx.strokeStyle = active ? '#ffd166' : '#6b5a40'; ctx.stroke();
+  text(label, x+w/2, y+h/2+6, 16, disabled ? '#8a7f6d' : '#fff7e8', 'center', true);
+}
+function drawPanel(){
+  const X = 916, Wd = 340;
+  ctx.fillStyle = '#211a13'; rr(X-12, OY-8, Wd+24, TILE*H+16, 12); ctx.fill();
+  ctx.strokeStyle = '#4a3d2c'; ctx.stroke();
+  let y = OY + 22;
+  text('EMBER SQUAD', X, y, 21, '#e8c872', 'left', true); y += 26;
+  const m = MISSIONS[G.mission];
+  y = wrap(m.title, X, y, Wd, 16, '#fff7e8', 20);
+  y = wrap(m.objective, X, y+2, Wd, 14, '#cfc7b8', 18);
+  const phaseTxt = G.phase === 'player' ? 'YOUR TURN' : 'ENEMY TURN';
+  text('Round ' + G.round + (m.type==='survive' ? ' / survive ' + m.rounds : '') +
+       '   ·   ' + phaseTxt, X, y+8, 15,
+       G.phase === 'player' ? '#a8d08d' : '#ffb3ab', 'left', true);
+  y += 34;
+  /* squad cards */
+  for (const u of G.squad){
+    const sel = G.sel === u;
+    ctx.fillStyle = sel ? '#3d2f1e' : '#2a2118';
+    rr(X, y-16, Wd, 40, 7); ctx.fill();
+    if (sel){ ctx.strokeStyle = '#ffd166'; ctx.stroke(); }
+    ctx.fillStyle = u.color;
+    ctx.beginPath(); ctx.arc(X+20, y+4, 13, 0, 7); ctx.fill();
+    text(u.letter, X+20, y+10, 14, '#fff7e8', 'center', true);
+    text(u.name + ' · ' + u.role, X+42, y+1, 15,
+         u.alive ? '#fff7e8' : '#8a7f6d', 'left', true);
+    text(u.alive ? 'HP ' + u.hp + '/' + u.maxhp + '   AP ' + u.ap +
+                   '   RNG ' + u.range + '   DMG ' + u.dmg[0] + '-' + u.dmg[1]
+                 : 'DOWN — revives next mission', X+42, y+19, 13, '#cfc7b8');
+    G.buttons.push({ x:X, y:y-16, w:Wd, h:40, disabled:false,
+      action:(function(uu){ return function(){
+        if (uu.alive && G.phase === 'player') selectUnit(uu); }; })(u) });
+    y += 48;
+  }
+  y += 4;
+  const u = G.sel;
+  if (u && u.alive){
+    const bw = (Wd - 16) / 3;
+    button(X, y, bw, 40, '1 Move', function(){ G.mode='move'; },
+           G.mode==='move', u.ap<=0 || G.phase!=='player');
+    button(X+bw+8, y, bw, 40, '2 Shoot', function(){ G.mode='shoot'; },
+           G.mode==='shoot', u.ap<=0 || G.phase!=='player');
+    button(X+2*(bw+8), y, bw, 40, '3 ' + u.ability, function(){ G.mode='ability'; },
+           G.mode==='ability', u.ap<=0 || G.phase!=='player');
+    y += 52;
+    y = wrap(u.ability + ': ' + u.abText, X, y, Wd, 13.5, '#e8c872', 17);
+  }
+  /* hovered / selected enemy intent readout */
+  let focus = null;
+  if (G.hover) focus = unitAt(G.hover.x, G.hover.y);
+  if (focus && focus.side === 'e' && focus.alive){
+    y += 2;
+    y = wrap(focus.name + ' HP ' + focus.hp + '/' + focus.maxhp +
+             ' — intent: ' + focus.intent, X, y, Wd, 14, '#ffb3ab', 18);
+  }
+  button(X, OY + TILE*H - 52, Wd, 44, 'END TURN  (Space)',
+         endPlayerTurn, false, G.phase!=='player' || G.busy);
+  /* log */
+  let ly = OY + TILE*H - 72;
+  for (let i=0;i<Math.min(4,G.log.length);i++){
+    text(G.log[i].slice(0,52), X, ly, 12.5, i===0 ? '#fff7e8' : '#9a8f7d');
+    ly -= 17;
+  }
+}
+function drawPlay(now){
+  ctx.fillStyle = '#171209'; ctx.fillRect(0,0,1280,800);
+  text('EMBER SQUAD', 24, 44, 30, '#e8c872', 'left', true);
+  text('Cover halves the odds. High ground wins fights. Read the red intent icons.',
+       24, 74, 16, '#cfc7b8');
+  text('Click unit/tile · 1/2/3 actions · Tab next · arrows+Enter · Space end turn',
+       1256, 44, 14, '#9a8f7d', 'right');
+  G.buttons = [];
+  for (let y=0;y<H;y++) for (let x=0;x<W;x++) drawTile(x,y);
+  drawHighlights();
+  const all = G.enemies.concat(G.squad).sort(function(a,b){ return a.y-b.y; });
+  for (const u of all) drawUnit(u);
+  drawEffects(now);
+  drawPanel();
+}
+function drawTitle(){
+  ctx.fillStyle = '#171209'; ctx.fillRect(0,0,1280,800);
+  /* ember field */
+  for (let i=0;i<90;i++){
+    const ex = (i*173) % 1280, ey = (i*271) % 800;
+    ctx.fillStyle = 'rgba(255,' + (120+(i%5)*22) + ',60,' + (0.25+(i%4)*0.16) + ')';
+    ctx.beginPath(); ctx.arc(ex, ey, 1.6+(i%3), 0, 7); ctx.fill();
+  }
+  text('EMBER SQUAD', 640, 210, 84, '#e8c872', 'center', true);
+  text('Four soldiers. Three missions. Every enemy shows its intent.', 640, 262, 22, '#fff7e8', 'center');
+  const lines = [
+    'Vega (Assault) lobs grenades · Ilya (Sniper) deletes from high ground',
+    'Noor (Medic) patches wounds · Bruno (Heavy) pins enemies down',
+    '',
+    'Half cover −20% to be hit · full cover −40% and blocks sight',
+    'High ground +15% to hit · 2 action points per soldier per turn',
+    'Mission 1: eliminate · Mission 2: survive 5 rounds · Mission 3: extract',
+  ];
+  lines.forEach(function(s,i){ text(s, 640, 330+i*34, 19, '#cfc7b8', 'center'); });
+  G.buttons = [];
+  button(490, 580, 300, 58, 'DEPLOY  (Enter)', startCampaign, true, false);
+  text('Mouse + keyboard · deterministic seed ' + SEED, 640, 690, 15, '#9a8f7d', 'center');
+}
+function drawBrief(){
+  ctx.fillStyle = '#171209'; ctx.fillRect(0,0,1280,800);
+  const next = MISSIONS[G.mission+1];
+  text('MISSION COMPLETE', 640, 220, 54, '#a8d08d', 'center', true);
+  text('The squad regroups: half of all wounds patched, the fallen back on their feet.',
+       640, 282, 20, '#fff7e8', 'center');
+  let y = 350;
+  for (const u of G.squad){
+    text(u.name + ' · ' + u.role + ' — HP ' + u.hp + '/' + u.maxhp,
+         640, y, 20, u.color, 'center', true); y += 36;
+  }
+  text('Next: ' + next.title, 640, y+26, 24, '#e8c872', 'center', true);
+  text(next.objective, 640, y+62, 18, '#cfc7b8', 'center');
+  G.buttons = [];
+  button(490, 640, 300, 56, 'CONTINUE  (Enter)', nextMission, true, false);
+}
+function drawEnd(win){
+  ctx.fillStyle = '#171209'; ctx.fillRect(0,0,1280,800);
+  for (let i=0;i<70;i++){
+    const ex=(i*211)%1280, ey=(i*157)%800;
+    ctx.fillStyle = win ? 'rgba(255,190,80,.5)' : 'rgba(140,130,120,.35)';
+    ctx.beginPath(); ctx.arc(ex,ey,2+(i%3),0,7); ctx.fill();
+  }
+  text(win ? 'THE EMBER ENDURES' : 'SQUAD LOST', 640, 250, 64,
+       win ? '#e8c872' : '#c75146', 'center', true);
+  text(win ? 'All three missions complete. The relay burns bright again.'
+           : 'The depot keeps its secrets. Regroup and try again.',
+       640, 312, 21, '#fff7e8', 'center');
+  const acc = G.shots ? Math.round(100*G.hits/G.shots) : 0;
+  text('Hostiles down: ' + G.kills + '   ·   Shots: ' + G.shots +
+       '   ·   Accuracy: ' + acc + '%', 640, 380, 20, '#cfc7b8', 'center');
+  let y = 440;
+  for (const u of G.squad){
+    text(u.name + ' · ' + u.role + ' — ' + (u.alive ? 'HP ' + u.hp + '/' + u.maxhp : 'DOWN'),
+         640, y, 19, u.color, 'center', true); y += 34;
+  }
+  G.buttons = [];
+  button(490, 620, 300, 56, 'PLAY AGAIN  (Enter)', startCampaign, true, false);
+}
+function draw(now){
+  if (!G){ drawTitle(); return; }
+  if (G.screen === 'title') drawTitle();
+  else if (G.screen === 'brief') drawBrief();
+  else if (G.screen === 'win') drawEnd(true);
+  else if (G.screen === 'lose') drawEnd(false);
+  else drawPlay(now);
+}
+function loop(now){ draw(now); requestAnimationFrame(loop); }
+
+/* ---------- flow + input ---------- */
+function startCampaign(){
+  enemySeq = 0;
+  rngState = SEED >>> 0;
+  startMission(0, newSquad());
+}
+function nextMission(){
+  const totals = { kills:G.kills, shots:G.shots, hits:G.hits };
+  const idx = G.mission + 1, squad = G.squad;
+  startMission(idx, squad);
+  G.kills = totals.kills; G.shots = totals.shots; G.hits = totals.hits;
+}
+function tileFromEvent(ev){
+  const r = cv.getBoundingClientRect();
+  const mx = (ev.clientX - r.left) * 1280 / r.width;
+  const my = (ev.clientY - r.top) * 800 / r.height;
+  return { mx:mx, my:my,
+           x:Math.floor((mx-OX)/TILE), y:Math.floor((my-OY)/TILE) };
+}
+function clickTile(x,y){
+  if (G.screen !== 'play' || G.phase !== 'player' || G.busy || G.over) return;
+  const clicked = unitAt(x,y);
+  const u = G.sel;
+  if (clicked && clicked.side === 'p'){ selectUnit(clicked); return; }
+  if (!u || !u.alive || u.ap <= 0) return;
+  if (G.mode === 'move'){
+    const reach = reachable(u);
+    if ((x+','+y) in reach) doMove(u,x,y);
+  } else if (G.mode === 'shoot'){
+    if (clicked && clicked.side === 'e' && canShoot(u,clicked)) doShoot(u,clicked);
+  } else if (G.mode === 'ability'){
+    const ok = abilityTargets(u).some(function(s){ return s[0]===x && s[1]===y; });
+    if (ok) doAbility(u,x,y);
+  }
+}
+cv.addEventListener('click', function(ev){
+  const p = tileFromEvent(ev);
+  for (const b of G.buttons){
+    if (!b.disabled && p.mx>=b.x && p.mx<=b.x+b.w && p.my>=b.y && p.my<=b.y+b.h){
+      b.action(); return;
+    }
+  }
+  if (p.x>=0 && p.x<W && p.y>=0 && p.y<H) clickTile(p.x,p.y);
+});
+cv.addEventListener('mousemove', function(ev){
+  const p = tileFromEvent(ev);
+  G.hover = (p.x>=0 && p.x<W && p.y>=0 && p.y<H) ? { x:p.x, y:p.y } : null;
+});
+document.addEventListener('keydown', function(ev){
+  const k = ev.key;
+  if (G.screen === 'title' || G.screen === 'win' || G.screen === 'lose'){
+    if (k === 'Enter' || k === ' ') startCampaign();
+    return;
+  }
+  if (G.screen === 'brief'){ if (k === 'Enter' || k === ' ') nextMission(); return; }
+  if (G.screen !== 'play') return;
+  if (k === 'Tab'){
+    ev.preventDefault();
+    const alive = G.squad.filter(function(u){ return u.alive; });
+    const i = alive.indexOf(G.sel);
+    selectUnit(alive[(i+1) % alive.length]);
+  }
+  else if (k === '1') G.mode = 'move';
+  else if (k === '2') G.mode = 'shoot';
+  else if (k === '3') G.mode = 'ability';
+  else if (k === ' '){ ev.preventDefault(); endPlayerTurn(); }
+  else if (k === 'Escape') G.mode = 'move';
+  else if (k === 'ArrowLeft' || k === 'a') G.cursor.x = clamp(G.cursor.x-1,0,W-1);
+  else if (k === 'ArrowRight' || k === 'd') G.cursor.x = clamp(G.cursor.x+1,0,W-1);
+  else if (k === 'ArrowUp' || k === 'w') G.cursor.y = clamp(G.cursor.y-1,0,H-1);
+  else if (k === 'ArrowDown' || k === 's') G.cursor.y = clamp(G.cursor.y+1,0,H-1);
+  else if (k === 'Enter') clickTile(G.cursor.x, G.cursor.y);
+});
+
+/* ---------- screenshot staging (deterministic) ---------- */
+function stageShot(){
+  if (SHOT === 'title'){ G = { screen:'title', buttons:[] }; return; }
+  startCampaign();
+  if (SHOT === 'battle'){
+    /* mid-fight mission 1: squad advanced, one grunt wounded */
+    const pos = [[3,5],[2,6],[4,7],[5,6]];
+    G.squad.forEach(function(u,i){ u.x=pos[i][0]; u.y=pos[i][1]; });
+    G.squad[0].hp = 11; G.squad[3].hp = 16;
+    G.enemies[0].x = 8; G.enemies[0].y = 3; G.enemies[0].hp = 5;
+    G.enemies[2].x = 7; G.enemies[2].y = 4;
+    G.round = 3;
+    selectUnit(G.squad[0]); G.mode = 'shoot';
+    G.hover = { x:8, y:3 };
+    log('Vega hits Grunt for 3 (75%).');
+    log('— Round 3: your move —');
+    computeIntents();
+  } else if (SHOT === 'hold'){
+    const totals = { kills:5, shots:14, hits:9 };
+    startMission(1, G.squad);
+    G.kills = totals.kills; G.shots = totals.shots; G.hits = totals.hits;
+    G.round = 3;
+    G.squad[0].hp = 9; G.squad[1].hp = 7; G.squad[2].hp = 10; G.squad[3].hp = 14;
+    G.enemies.push(makeEnemy('rusher',0,0,enemySeq++));
+    G.enemies.push(makeEnemy('grunt',11,0,enemySeq++));
+    G.enemies[0].x = 2; G.enemies[0].y = 2;
+    G.enemies[2].x = 3; G.enemies[2].y = 4;
+    selectUnit(G.squad[3]); G.mode = 'move';
+    log('Reinforcements arrive!');
+    log('— Round 3: your move —');
+    computeIntents();
+  } else if (SHOT === 'victory'){
+    startMission(2, G.squad);
+    G.kills = 17; G.shots = 41; G.hits = 29;
+    G.squad[0].hp = 8; G.squad[1].hp = 5; G.squad[2].hp = 9; G.squad[3].hp = 12;
+    G.screen = 'win'; G.over = true;
+  }
+}
+G = { screen:'title', buttons:[] };
+if (SHOT) stageShot();
+requestAnimationFrame(loop);
+</script>
+</body>
+</html>
